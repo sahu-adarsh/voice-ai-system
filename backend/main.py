@@ -81,10 +81,17 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 # Generate speech and save to WAV
                 with wave.open(temp_wav_path, 'wb') as wav_file:
-                    voice.synthesize(response_text, wav_file)
+                    # Configure WAV file parameters for Piper output
+                    wav_file.setnchannels(1)  # Mono audio
+                    wav_file.setsampwidth(2)  # 16-bit audio
+                    wav_file.setframerate(voice.config.sample_rate)
+
+                    # Synthesize returns AudioChunk objects with audio_int16_bytes
+                    for audio_chunk in voice.synthesize(response_text):
+                        wav_file.writeframes(audio_chunk.audio_int16_bytes)
 
                 # Read and send WAV file
-                if os.path.exists(temp_wav_path) and os.path.getsize(temp_wav_path) > 0:
+                if os.path.exists(temp_wav_path) and os.path.getsize(temp_wav_path) > 44:  # More than just WAV header
                     with open(temp_wav_path, 'rb') as f:
                         audio_output = f.read()
 
@@ -94,7 +101,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     # Clean up
                     os.unlink(temp_wav_path)
                 else:
-                    print("TTS generated empty audio")
+                    print(f"TTS generated insufficient audio: {os.path.getsize(temp_wav_path) if os.path.exists(temp_wav_path) else 0} bytes")
 
             except ImportError:
                 print("piper-tts not installed, using fallback")

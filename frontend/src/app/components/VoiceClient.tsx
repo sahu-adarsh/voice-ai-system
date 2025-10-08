@@ -106,7 +106,7 @@ export default function VoiceClient() {
 
       <button
         onClick={isRecording ? stopRecording : startRecording}
-        className={`px-8 py-4 rounded-full text-black font-semibold ${
+        className={`px-8 py-4 rounded-full text-white font-semibold ${
           isRecording ? 'bg-red-500 hover:bg-red-600' : 'bg-blue-500 hover:bg-blue-600'
         }`}
       >
