@@ -2,11 +2,13 @@ from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from faster_whisper import WhisperModel
 import ollama
-import subprocess
 import asyncio
 import json
 import io
+import tempfile
+import os
 import wave
+import struct
 
 app = FastAPI()
 
@@ -32,10 +34,19 @@ async def websocket_endpoint(websocket: WebSocket):
             # Receive audio data from client
             data = await websocket.receive_bytes()
 
-            # Step 1: STT - Convert speech to text
-            audio_file = io.BytesIO(data)
-            segments, _ = whisper_model.transcribe(audio_file, beam_size=5)
-            text = " ".join([segment.text for segment in segments])
+            # Save to temporary file (Whisper handles various formats better with files)
+            with tempfile.NamedTemporaryFile(suffix='.webm', delete=False) as temp_audio:
+                temp_audio.write(data)
+                temp_path = temp_audio.name
+
+            try:
+                # Step 1: STT - Convert speech to text
+                segments, _ = whisper_model.transcribe(temp_path, beam_size=5)
+                text = " ".join([segment.text for segment in segments])
+            finally:
+                # Clean up temp file
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
 
             if not text.strip():
                 continue
@@ -55,25 +66,55 @@ async def websocket_endpoint(websocket: WebSocket):
                 response_text += content
                 await websocket.send_json({"type": "llm_chunk", "text": content})
 
-            # Step 3: TTS - Convert response to speech
-            tts_process = subprocess.Popen(
-                [
-                    "piper",
-                    "--model", "models/piper/en_US-lessac-medium.onnx",
-                    "--output-raw"
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
-            )
+            # Step 3: TTS - Convert response to speech using Python library
+            print(f"Generating TTS for: {response_text[:50]}...")
 
-            audio_output, _ = tts_process.communicate(input=response_text.encode())
+            try:
+                from piper import PiperVoice
 
-            # Send audio back to client
-            await websocket.send_bytes(audio_output)
+                # Initialize Piper voice
+                voice = PiperVoice.load("models/piper/en_US-lessac-medium.onnx")
+
+                # Create temp WAV file
+                with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as temp_wav:
+                    temp_wav_path = temp_wav.name
+
+                # Generate speech and save to WAV
+                with wave.open(temp_wav_path, 'wb') as wav_file:
+                    voice.synthesize(response_text, wav_file)
+
+                # Read and send WAV file
+                if os.path.exists(temp_wav_path) and os.path.getsize(temp_wav_path) > 0:
+                    with open(temp_wav_path, 'rb') as f:
+                        audio_output = f.read()
+
+                    print(f"Sending {len(audio_output)} bytes of audio")
+                    await websocket.send_bytes(audio_output)
+
+                    # Clean up
+                    os.unlink(temp_wav_path)
+                else:
+                    print("TTS generated empty audio")
+
+            except ImportError:
+                print("piper-tts not installed, using fallback")
+                # Fallback: send empty audio or error
+                await websocket.send_json({
+                    "type": "error",
+                    "message": "TTS not available. Install: pip install piper-tts"
+                })
+            except Exception as tts_error:
+                print(f"TTS Error: {tts_error}")
+                await websocket.send_json({"type": "error", "message": f"TTS failed: {str(tts_error)}"})
 
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"WebSocket Error: {e}")
+        import traceback
+        traceback.print_exc()
+        try:
+            await websocket.send_json({"type": "error", "message": str(e)})
+        except:
+            pass
     finally:
         await websocket.close()
 
