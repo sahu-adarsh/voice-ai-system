@@ -1,14 +1,13 @@
 from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from faster_whisper import WhisperModel
+from piper import PiperVoice
 import ollama
-import asyncio
-import json
 import io
 import tempfile
 import os
 import wave
-import struct
+import re
 
 app = FastAPI()
 
@@ -55,13 +54,9 @@ async def websocket_endpoint(websocket: WebSocket):
 
             # Step 2 & 3: LLM + TTS - Stream response and convert to audio in real-time
             try:
-                from piper import PiperVoice
-                import re
-
-                # Initialize Piper voice once
+                # Initialize Piper voice
                 voice = PiperVoice.load("models/piper/en_US-lessac-medium.onnx")
 
-                response_text = ""
                 text_buffer = ""
                 sentence_endings = re.compile(r'[.!?]\s*')
 
@@ -73,7 +68,6 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 for chunk in stream:
                     content = chunk['message']['content']
-                    response_text += content
                     text_buffer += content
 
                     # Send text chunk to frontend
@@ -83,11 +77,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     sentences = sentence_endings.split(text_buffer)
 
                     # Process complete sentences (all but the last fragment)
-                    for i in range(len(sentences) - 1):
-                        sentence = sentences[i].strip()
+                    for sentence in sentences[:-1]:
+                        sentence = sentence.strip()
                         if sentence:
-                            print(f"Generating TTS for sentence: {sentence[:50]}...")
-
                             # Generate audio for this sentence and stream it
                             audio_data = io.BytesIO()
                             with wave.open(audio_data, 'wb') as wav_file:
@@ -109,7 +101,6 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 # Process any remaining text in buffer
                 if text_buffer.strip():
-                    print(f"Generating TTS for final fragment: {text_buffer[:50]}...")
                     audio_data = io.BytesIO()
                     with wave.open(audio_data, 'wb') as wav_file:
                         wav_file.setnchannels(1)
@@ -127,12 +118,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 # Signal end of audio stream
                 await websocket.send_json({"type": "audio_complete"})
 
-            except ImportError:
-                print("piper-tts not installed, using fallback")
-                await websocket.send_json({
-                    "type": "error",
-                    "message": "TTS not available. Install: pip install piper-tts"
-                })
             except Exception as tts_error:
                 print(f"TTS Error: {tts_error}")
                 await websocket.send_json({"type": "error", "message": f"TTS failed: {str(tts_error)}"})

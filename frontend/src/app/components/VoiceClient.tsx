@@ -15,17 +15,13 @@ export default function VoiceClient() {
   const isPlayingRef = useRef(false);
 
   useEffect(() => {
-    // Connect WebSocket
     wsRef.current = new WebSocket('ws://localhost:8000/ws');
 
     wsRef.current.onmessage = async (event) => {
       if (event.data instanceof Blob) {
-        // Audio chunk from streaming TTS
-        console.log('Received audio blob:', event.data.size, 'bytes');
         const audioBuffer = await event.data.arrayBuffer();
         audioQueueRef.current.push(audioBuffer);
 
-        // Start playing if not already playing
         if (!isPlayingRef.current) {
           playNextAudioChunk();
         }
@@ -37,20 +33,13 @@ export default function VoiceClient() {
           setError('');
         } else if (data.type === 'llm_chunk') {
           setResponse(prev => prev + data.text);
-        } else if (data.type === 'audio_chunk_start') {
-          // Marker that next binary message is an audio chunk
-          console.log('Audio chunk incoming...');
-        } else if (data.type === 'audio_complete') {
-          console.log('Audio stream complete');
         } else if (data.type === 'error') {
           setError(data.message);
-          console.error('Backend error:', data.message);
         }
       }
     };
 
-    wsRef.current.onerror = (error) => {
-      console.error('WebSocket error:', error);
+    wsRef.current.onerror = () => {
       setError('Connection error');
     };
 
@@ -59,11 +48,7 @@ export default function VoiceClient() {
 
   const startRecording = async () => {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-
-    // Use audio/webm for better browser compatibility
-    const mediaRecorder = new MediaRecorder(stream, {
-      mimeType: 'audio/webm'
-    });
+    const mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
     mediaRecorderRef.current = mediaRecorder;
 
     const audioChunks: Blob[] = [];
@@ -103,7 +88,6 @@ export default function VoiceClient() {
 
       const context = audioContextRef.current;
 
-      // Resume context if suspended (browser autoplay policy)
       if (context.state === 'suspended') {
         await context.resume();
       }
@@ -113,17 +97,13 @@ export default function VoiceClient() {
       source.buffer = buffer;
       source.connect(context.destination);
 
-      // Play next chunk when this one ends
       source.onended = () => {
         playNextAudioChunk();
       };
 
       source.start();
-      console.log('Playing audio chunk:', buffer.duration, 'seconds');
     } catch (err) {
-      console.error('Audio playback error:', err);
       setError('Failed to play audio: ' + (err as Error).message);
-      // Try to play next chunk even if this one failed
       playNextAudioChunk();
     }
   };
