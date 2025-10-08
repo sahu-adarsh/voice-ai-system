@@ -53,59 +53,82 @@ async def websocket_endpoint(websocket: WebSocket):
 
             await websocket.send_json({"type": "transcript", "text": text})
 
-            # Step 2: LLM - Generate response
-            response_text = ""
-            stream = ollama.chat(
-                model='mistral',
-                messages=[{'role': 'user', 'content': text}],
-                stream=True,
-            )
-
-            for chunk in stream:
-                content = chunk['message']['content']
-                response_text += content
-                await websocket.send_json({"type": "llm_chunk", "text": content})
-
-            # Step 3: TTS - Convert response to speech using Python library
-            print(f"Generating TTS for: {response_text[:50]}...")
-
+            # Step 2 & 3: LLM + TTS - Stream response and convert to audio in real-time
             try:
                 from piper import PiperVoice
+                import re
 
-                # Initialize Piper voice
+                # Initialize Piper voice once
                 voice = PiperVoice.load("models/piper/en_US-lessac-medium.onnx")
 
-                # Create temp WAV file
-                with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as temp_wav:
-                    temp_wav_path = temp_wav.name
+                response_text = ""
+                text_buffer = ""
+                sentence_endings = re.compile(r'[.!?]\s*')
 
-                # Generate speech and save to WAV
-                with wave.open(temp_wav_path, 'wb') as wav_file:
-                    # Configure WAV file parameters for Piper output
-                    wav_file.setnchannels(1)  # Mono audio
-                    wav_file.setsampwidth(2)  # 16-bit audio
-                    wav_file.setframerate(voice.config.sample_rate)
+                stream = ollama.chat(
+                    model='mistral',
+                    messages=[{'role': 'user', 'content': text}],
+                    stream=True,
+                )
 
-                    # Synthesize returns AudioChunk objects with audio_int16_bytes
-                    for audio_chunk in voice.synthesize(response_text):
-                        wav_file.writeframes(audio_chunk.audio_int16_bytes)
+                for chunk in stream:
+                    content = chunk['message']['content']
+                    response_text += content
+                    text_buffer += content
 
-                # Read and send WAV file
-                if os.path.exists(temp_wav_path) and os.path.getsize(temp_wav_path) > 44:  # More than just WAV header
-                    with open(temp_wav_path, 'rb') as f:
-                        audio_output = f.read()
+                    # Send text chunk to frontend
+                    await websocket.send_json({"type": "llm_chunk", "text": content})
 
-                    print(f"Sending {len(audio_output)} bytes of audio")
-                    await websocket.send_bytes(audio_output)
+                    # Check if we have a complete sentence
+                    sentences = sentence_endings.split(text_buffer)
 
-                    # Clean up
-                    os.unlink(temp_wav_path)
-                else:
-                    print(f"TTS generated insufficient audio: {os.path.getsize(temp_wav_path) if os.path.exists(temp_wav_path) else 0} bytes")
+                    # Process complete sentences (all but the last fragment)
+                    for i in range(len(sentences) - 1):
+                        sentence = sentences[i].strip()
+                        if sentence:
+                            print(f"Generating TTS for sentence: {sentence[:50]}...")
+
+                            # Generate audio for this sentence and stream it
+                            audio_data = io.BytesIO()
+                            with wave.open(audio_data, 'wb') as wav_file:
+                                wav_file.setnchannels(1)
+                                wav_file.setsampwidth(2)
+                                wav_file.setframerate(voice.config.sample_rate)
+
+                                for audio_chunk in voice.synthesize(sentence):
+                                    wav_file.writeframes(audio_chunk.audio_int16_bytes)
+
+                            # Send audio chunk to frontend
+                            audio_bytes = audio_data.getvalue()
+                            if len(audio_bytes) > 44:  # More than WAV header
+                                await websocket.send_json({"type": "audio_chunk_start"})
+                                await websocket.send_bytes(audio_bytes)
+
+                    # Keep the last incomplete fragment in buffer
+                    text_buffer = sentences[-1] if sentences else ""
+
+                # Process any remaining text in buffer
+                if text_buffer.strip():
+                    print(f"Generating TTS for final fragment: {text_buffer[:50]}...")
+                    audio_data = io.BytesIO()
+                    with wave.open(audio_data, 'wb') as wav_file:
+                        wav_file.setnchannels(1)
+                        wav_file.setsampwidth(2)
+                        wav_file.setframerate(voice.config.sample_rate)
+
+                        for audio_chunk in voice.synthesize(text_buffer):
+                            wav_file.writeframes(audio_chunk.audio_int16_bytes)
+
+                    audio_bytes = audio_data.getvalue()
+                    if len(audio_bytes) > 44:
+                        await websocket.send_json({"type": "audio_chunk_start"})
+                        await websocket.send_bytes(audio_bytes)
+
+                # Signal end of audio stream
+                await websocket.send_json({"type": "audio_complete"})
 
             except ImportError:
                 print("piper-tts not installed, using fallback")
-                # Fallback: send empty audio or error
                 await websocket.send_json({
                     "type": "error",
                     "message": "TTS not available. Install: pip install piper-tts"
