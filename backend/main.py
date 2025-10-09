@@ -28,110 +28,167 @@ whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
 
+    # Maintain conversation history
+    conversation_history = [
+        {'role': 'system', 'content': 'You are a helpful AI assistant. Keep responses very concise and natural for voice conversation. Respond as if in a real-time conversation.'}
+    ]
+
+    processing = False
+
+    async def process_audio(audio_data):
+        nonlocal processing
+
+        if processing:
+            return
+
+        processing = True
+
+        # Determine file extension based on data
+        # WebM starts with 0x1A45DFA3, WAV starts with "RIFF"
+        suffix = '.webm'
+        if audio_data[:4] == b'RIFF':
+            suffix = '.wav'
+
+        # Save to temporary file
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_audio:
+            temp_audio.write(audio_data)
+            temp_path = temp_audio.name
+
+        try:
+            # Step 1: STT - Convert speech to text with VAD filter
+            segments, _ = whisper_model.transcribe(
+                temp_path,
+                beam_size=5,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=500)
+            )
+            text = " ".join([segment.text for segment in segments]).strip()
+        except Exception as e:
+            print(f"Transcription error: {e}")
+            text = ""
+        finally:
+            # Clean up temp file
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+        if not text:
+            processing = False
+            return
+
+        await websocket.send_json({"type": "transcript", "text": text, "role": "user"})
+
+        # Add user message to history
+        conversation_history.append({'role': 'user', 'content': text})
+
+        # Step 2 & 3: LLM + TTS - Stream response and convert to audio in real-time
+        try:
+            # Initialize Piper voice
+            voice = PiperVoice.load("models/piper/en_US-lessac-medium.onnx")
+
+            text_buffer = ""
+            full_response = ""
+            sentence_endings = re.compile(r'[.!?]\s*')
+
+            stream = ollama.chat(
+                model='mistral',
+                messages=conversation_history,
+                stream=True,
+            )
+
+            for chunk in stream:
+                content = chunk['message']['content']
+                text_buffer += content
+                full_response += content
+
+                # Send text chunk to frontend
+                await websocket.send_json({"type": "llm_chunk", "text": content})
+
+                # Check if we have a complete sentence
+                sentences = sentence_endings.split(text_buffer)
+
+                # Process complete sentences (all but the last fragment)
+                for sentence in sentences[:-1]:
+                    sentence = sentence.strip()
+                    if sentence:
+                        # Generate audio for this sentence and stream it
+                        audio_data = io.BytesIO()
+                        with wave.open(audio_data, 'wb') as wav_file:
+                            wav_file.setnchannels(1)
+                            wav_file.setsampwidth(2)
+                            wav_file.setframerate(voice.config.sample_rate)
+
+                            for audio_chunk in voice.synthesize(sentence):
+                                wav_file.writeframes(audio_chunk.audio_int16_bytes)
+
+                        # Send audio chunk to frontend
+                        audio_bytes = audio_data.getvalue()
+                        if len(audio_bytes) > 44:  # More than WAV header
+                            await websocket.send_bytes(audio_bytes)
+
+                # Keep the last incomplete fragment in buffer
+                text_buffer = sentences[-1] if sentences else ""
+
+            # Process any remaining text in buffer
+            if text_buffer.strip():
+                audio_data = io.BytesIO()
+                with wave.open(audio_data, 'wb') as wav_file:
+                    wav_file.setnchannels(1)
+                    wav_file.setsampwidth(2)
+                    wav_file.setframerate(voice.config.sample_rate)
+
+                    for audio_chunk in voice.synthesize(text_buffer):
+                        wav_file.writeframes(audio_chunk.audio_int16_bytes)
+
+                audio_bytes = audio_data.getvalue()
+                if len(audio_bytes) > 44:
+                    await websocket.send_bytes(audio_bytes)
+
+            # Signal end of response and send full transcript
+            await websocket.send_json({
+                "type": "assistant_complete",
+                "text": full_response,
+                "role": "assistant"
+            })
+
+            # Add assistant response to history
+            conversation_history.append({'role': 'assistant', 'content': full_response})
+
+        except Exception as tts_error:
+            print(f"TTS Error: {tts_error}")
+            await websocket.send_json({"type": "error", "message": f"TTS failed: {str(tts_error)}"})
+
+        processing = False
+
     try:
         while True:
-            # Receive audio data from client
-            data = await websocket.receive_bytes()
+            # Receive message from client
+            message = await websocket.receive()
 
-            # Save to temporary file (Whisper handles various formats better with files)
-            with tempfile.NamedTemporaryFile(suffix='.webm', delete=False) as temp_audio:
-                temp_audio.write(data)
-                temp_path = temp_audio.name
+            # Check for disconnect
+            if message['type'] == 'websocket.disconnect':
+                break
 
-            try:
-                # Step 1: STT - Convert speech to text
-                segments, _ = whisper_model.transcribe(temp_path, beam_size=5)
-                text = " ".join([segment.text for segment in segments])
-            finally:
-                # Clean up temp file
-                if os.path.exists(temp_path):
-                    os.unlink(temp_path)
+            # Check if it's audio data
+            if 'bytes' in message:
+                data = message['bytes']
 
-            if not text.strip():
-                continue
+                # Skip very small chunks (likely noise)
+                if len(data) < 5000:
+                    continue
 
-            await websocket.send_json({"type": "transcript", "text": text})
-
-            # Step 2 & 3: LLM + TTS - Stream response and convert to audio in real-time
-            try:
-                # Initialize Piper voice
-                voice = PiperVoice.load("models/piper/en_US-lessac-medium.onnx")
-
-                text_buffer = ""
-                sentence_endings = re.compile(r'[.!?]\s*')
-
-                stream = ollama.chat(
-                    model='mistral',
-                    messages=[{'role': 'user', 'content': text}],
-                    stream=True,
-                )
-
-                for chunk in stream:
-                    content = chunk['message']['content']
-                    text_buffer += content
-
-                    # Send text chunk to frontend
-                    await websocket.send_json({"type": "llm_chunk", "text": content})
-
-                    # Check if we have a complete sentence
-                    sentences = sentence_endings.split(text_buffer)
-
-                    # Process complete sentences (all but the last fragment)
-                    for sentence in sentences[:-1]:
-                        sentence = sentence.strip()
-                        if sentence:
-                            # Generate audio for this sentence and stream it
-                            audio_data = io.BytesIO()
-                            with wave.open(audio_data, 'wb') as wav_file:
-                                wav_file.setnchannels(1)
-                                wav_file.setsampwidth(2)
-                                wav_file.setframerate(voice.config.sample_rate)
-
-                                for audio_chunk in voice.synthesize(sentence):
-                                    wav_file.writeframes(audio_chunk.audio_int16_bytes)
-
-                            # Send audio chunk to frontend
-                            audio_bytes = audio_data.getvalue()
-                            if len(audio_bytes) > 44:  # More than WAV header
-                                await websocket.send_json({"type": "audio_chunk_start"})
-                                await websocket.send_bytes(audio_bytes)
-
-                    # Keep the last incomplete fragment in buffer
-                    text_buffer = sentences[-1] if sentences else ""
-
-                # Process any remaining text in buffer
-                if text_buffer.strip():
-                    audio_data = io.BytesIO()
-                    with wave.open(audio_data, 'wb') as wav_file:
-                        wav_file.setnchannels(1)
-                        wav_file.setsampwidth(2)
-                        wav_file.setframerate(voice.config.sample_rate)
-
-                        for audio_chunk in voice.synthesize(text_buffer):
-                            wav_file.writeframes(audio_chunk.audio_int16_bytes)
-
-                    audio_bytes = audio_data.getvalue()
-                    if len(audio_bytes) > 44:
-                        await websocket.send_json({"type": "audio_chunk_start"})
-                        await websocket.send_bytes(audio_bytes)
-
-                # Signal end of audio stream
-                await websocket.send_json({"type": "audio_complete"})
-
-            except Exception as tts_error:
-                print(f"TTS Error: {tts_error}")
-                await websocket.send_json({"type": "error", "message": f"TTS failed: {str(tts_error)}"})
+                # Process this complete audio segment
+                await process_audio(data)
 
     except Exception as e:
-        print(f"WebSocket Error: {e}")
-        import traceback
-        traceback.print_exc()
+        if "disconnect" not in str(e).lower():
+            print(f"WebSocket Error: {e}")
+            import traceback
+            traceback.print_exc()
+    finally:
         try:
-            await websocket.send_json({"type": "error", "message": str(e)})
+            await websocket.close()
         except:
             pass
-    finally:
-        await websocket.close()
 
 @app.get("/health")
 async def health():
