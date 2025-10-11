@@ -22,7 +22,7 @@ app.add_middleware(
 
 # Initialize models
 # "mps" (Metal Performance Shaders) for Mac, "cuda" for NVIDIA GPUs, "cpu" for CPU
-whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
+whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
