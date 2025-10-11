@@ -12,6 +12,7 @@ export default function VoiceClient() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [currentResponse, setCurrentResponse] = useState('');
   const [error, setError] = useState('');
+  const [isRecording, setIsRecording] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -20,6 +21,8 @@ export default function VoiceClient() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const silenceTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   useEffect(() => {
     wsRef.current = new WebSocket('ws://localhost:8000/ws');
@@ -59,7 +62,6 @@ export default function VoiceClient() {
 
   const toggleConversation = async () => {
     if (!isActive) {
-      // Start continuous conversation
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -71,16 +73,21 @@ export default function VoiceClient() {
         });
         streamRef.current = stream;
 
-        // Try to use audio/wav if supported, otherwise fall back to webm
-        let mimeType = 'audio/webm';
-        if (MediaRecorder.isTypeSupported('audio/wav')) {
-          mimeType = 'audio/wav';
-        }
+        // Setup audio analyser for silence detection
+        const audioContext = new AudioContext();
+        audioContextRef.current = audioContext;
+        const source = audioContext.createMediaStreamSource(stream);
+        const analyser = audioContext.createAnalyser();
+        analyser.fftSize = 2048;
+        source.connect(analyser);
+        analyserRef.current = analyser;
 
+        const mimeType = MediaRecorder.isTypeSupported('audio/wav') ? 'audio/wav' : 'audio/webm';
         const mediaRecorder = new MediaRecorder(stream, { mimeType });
         mediaRecorderRef.current = mediaRecorder;
 
-        const audioChunks: Blob[] = [];
+        let audioChunks: Blob[] = [];
+        let isSpeaking = false;
 
         mediaRecorder.ondataavailable = (event) => {
           if (event.data.size > 0) {
@@ -91,27 +98,52 @@ export default function VoiceClient() {
         mediaRecorder.onstop = () => {
           if (audioChunks.length > 0 && wsRef.current?.readyState === WebSocket.OPEN) {
             const audioBlob = new Blob(audioChunks, { type: mimeType });
+            console.log('📤 Sending audio, size:', audioBlob.size);
             wsRef.current.send(audioBlob);
           }
-          audioChunks.length = 0;
+          audioChunks = [];
+          setIsRecording(false);
         };
 
-        // Record in 3-second segments
-        mediaRecorder.start();
+        // Check audio level periodically
+        const checkSilence = () => {
+          if (!analyserRef.current) return;
 
-        // Stop and restart every 3 seconds to create complete audio files
-        const intervalId = setInterval(() => {
-          if (mediaRecorder.state === 'recording') {
-            mediaRecorder.stop();
-            mediaRecorder.start();
+          const dataArray = new Uint8Array(analyserRef.current.frequencyBinCount);
+          analyserRef.current.getByteFrequencyData(dataArray);
+          const average = dataArray.reduce((a, b) => a + b) / dataArray.length;
+
+          const SPEECH_THRESHOLD = 10; // Adjust if needed
+          const SILENCE_DURATION = 1500; // 1.5 seconds of silence to stop recording
+
+          if (average > SPEECH_THRESHOLD) {
+            // Speech detected
+            if (!isSpeaking) {
+              console.log('🎤 Speech started');
+              isSpeaking = true;
+              setIsRecording(true);
+              mediaRecorder.start();
+            }
+            // Reset silence timeout
+            if (silenceTimeoutRef.current) {
+              clearTimeout(silenceTimeoutRef.current);
+            }
+            silenceTimeoutRef.current = setTimeout(() => {
+              if (mediaRecorder.state === 'recording') {
+                console.log('🔇 Silence detected, stopping recording');
+                mediaRecorder.stop();
+                isSpeaking = false;
+              }
+            }, SILENCE_DURATION);
           }
-        }, 3000);
+        };
 
-        // Store interval ID for cleanup
+        const intervalId = setInterval(checkSilence, 100);
         (mediaRecorder as any).intervalId = intervalId;
 
         setIsActive(true);
         setError('');
+        console.log('✅ Voice assistant started');
       } catch (err) {
         setError('Microphone access denied: ' + (err as Error).message);
       }
@@ -123,8 +155,16 @@ export default function VoiceClient() {
           mediaRecorderRef.current.stop();
         }
       }
+      if (silenceTimeoutRef.current) {
+        clearTimeout(silenceTimeoutRef.current);
+      }
       streamRef.current?.getTracks().forEach(track => track.stop());
+      if (audioContextRef.current) {
+        audioContextRef.current.close();
+      }
       setIsActive(false);
+      setIsRecording(false);
+      console.log('⏹ Voice assistant stopped');
     }
   };
 
@@ -138,7 +178,7 @@ export default function VoiceClient() {
     const audioBuffer = audioQueueRef.current.shift()!;
 
     try {
-      if (!audioContextRef.current) {
+      if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
         audioContextRef.current = new AudioContext();
       }
 
@@ -212,13 +252,22 @@ export default function VoiceClient() {
           onClick={toggleConversation}
           className={`w-40 h-40 rounded-full text-white font-semibold transition-all shadow-lg ${
             isActive
-              ? 'bg-red-500 hover:bg-red-600 animate-pulse'
+              ? 'bg-red-500 hover:bg-red-600'
               : 'bg-blue-500 hover:bg-blue-600'
-          }`}
+          } ${isRecording ? 'animate-pulse ring-4 ring-green-400' : ''}`}
         >
-          <div className="text-5xl mb-2">{isActive ? '⏹' : '🎤'}</div>
-          {/* <div className="text-sm">{isActive ? 'End' : 'Start'}</div> */}
+          <div className="text-5xl mb-2">
+            {isRecording ? '🎙️' : isActive ? '⏹' : '🎤'}
+          </div>
         </button>
+
+        {isActive && (
+          <div className="mt-6 text-center">
+            <p className="text-lg font-medium text-gray-700">
+              {isRecording ? '🟢 Listening...' : '⚪ Waiting for speech...'}
+            </p>
+          </div>
+        )}
 
         {error && (
           <div className="mt-8 w-full max-w-md p-4 bg-red-100 border border-red-400 rounded">
