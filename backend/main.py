@@ -37,17 +37,63 @@ async def websocket_endpoint(websocket: WebSocket):
     processing = False
     streaming_audio_chunks = []  # Buffer for streaming chunks
     streaming_active = False
+    accumulated_transcript = ""  # Progressive transcript accumulation
+    last_processed_length = 0  # Track what we've already processed
 
-    async def process_audio(audio_data, is_final=True):
-        nonlocal processing
-
-        if processing:
-            return
-
-        processing = True
+    async def process_audio_streaming(audio_data, is_final=False):
+        """Process audio with progressive transcription"""
+        nonlocal accumulated_transcript, last_processed_length
 
         # Determine file extension based on data
-        # WebM starts with 0x1A45DFA3, WAV starts with "RIFF"
+        suffix = '.webm'
+        if audio_data[:4] == b'RIFF':
+            suffix = '.wav'
+
+        # Save to temporary file
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_audio:
+            temp_audio.write(audio_data)
+            temp_path = temp_audio.name
+
+        try:
+            # Progressive transcription - transcribe accumulated audio
+            segments, _ = whisper_model.transcribe(
+                temp_path,
+                beam_size=5,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=500)
+            )
+            current_text = " ".join([segment.text for segment in segments]).strip()
+
+            if current_text:
+                # Send progressive transcript update
+                await websocket.send_json({
+                    "type": "transcript_partial" if not is_final else "transcript",
+                    "text": current_text,
+                    "role": "user",
+                    "is_final": is_final
+                })
+
+                # Update accumulated transcript
+                accumulated_transcript = current_text
+
+        except Exception as e:
+            print(f"Transcription error: {e}")
+        finally:
+            # Clean up temp file
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    async def process_audio(audio_data, is_final=True):
+        nonlocal processing, accumulated_transcript, last_processed_length
+
+        if processing and not is_final:
+            # Allow progressive updates but block final processing
+            return
+
+        if is_final:
+            processing = True
+
+        # Determine file extension based on data
         suffix = '.webm'
         if audio_data[:4] == b'RIFF':
             suffix = '.wav'
@@ -66,6 +112,17 @@ async def websocket_endpoint(websocket: WebSocket):
                 vad_parameters=dict(min_silence_duration_ms=500)
             )
             text = " ".join([segment.text for segment in segments]).strip()
+
+            if not is_final:
+                # Progressive transcript
+                if text and text != accumulated_transcript:
+                    accumulated_transcript = text
+                    await websocket.send_json({
+                        "type": "transcript_partial",
+                        "text": text,
+                        "role": "user",
+                        "is_final": False
+                    })
         except Exception as e:
             print(f"Transcription error: {e}")
             text = ""
@@ -74,16 +131,30 @@ async def websocket_endpoint(websocket: WebSocket):
             if os.path.exists(temp_path):
                 os.unlink(temp_path)
 
+        if not is_final:
+            return
+
+        # Final processing
+        text = accumulated_transcript or text
+        accumulated_transcript = ""  # Reset for next utterance
+        last_processed_length = 0
+
         if not text:
             processing = False
             return
 
-        await websocket.send_json({"type": "transcript", "text": text, "role": "user"})
+        await websocket.send_json({"type": "transcript", "text": text, "role": "user", "is_final": True})
 
         # Add user message to history
         conversation_history.append({'role': 'user', 'content': text})
 
-        # Step 2 & 3: LLM + TTS - Stream response and convert to audio in real-time
+        # Step 2 & 3: Incremental LLM + TTS - Start processing as soon as we have text
+        await process_llm_response()
+
+    async def process_llm_response():
+        """Process LLM response with incremental streaming"""
+        nonlocal processing, conversation_history
+
         try:
             # Initialize Piper voice
             voice = PiperVoice.load("models/piper/en_US-lessac-medium.onnx")
@@ -92,6 +163,7 @@ async def websocket_endpoint(websocket: WebSocket):
             full_response = ""
             sentence_endings = re.compile(r'[.!?]\s*')
 
+            # Incremental LLM streaming - start generating response immediately
             stream = ollama.chat(
                 model='mistral',
                 messages=conversation_history,
@@ -103,10 +175,10 @@ async def websocket_endpoint(websocket: WebSocket):
                 text_buffer += content
                 full_response += content
 
-                # Send text chunk to frontend
+                # Send text chunk to frontend immediately
                 await websocket.send_json({"type": "llm_chunk", "text": content})
 
-                # Check if we have a complete sentence
+                # Check if we have a complete sentence for TTS
                 sentences = sentence_endings.split(text_buffer)
 
                 # Process complete sentences (all but the last fragment)
@@ -157,8 +229,8 @@ async def websocket_endpoint(websocket: WebSocket):
             conversation_history.append({'role': 'assistant', 'content': full_response})
 
         except Exception as tts_error:
-            print(f"TTS Error: {tts_error}")
-            await websocket.send_json({"type": "error", "message": f"TTS failed: {str(tts_error)}"})
+            print(f"LLM/TTS Error: {tts_error}")
+            await websocket.send_json({"type": "error", "message": f"LLM/TTS failed: {str(tts_error)}"})
 
         processing = False
 
@@ -180,6 +252,8 @@ async def websocket_endpoint(websocket: WebSocket):
                             print("📡 Streaming mode started")
                             streaming_active = True
                             streaming_audio_chunks = []
+                            accumulated_transcript = ""
+                            last_processed_length = 0
                         elif data.get('type') == 'speech_end':
                             print("✅ Streaming mode ended, processing accumulated audio")
                             streaming_active = False
@@ -188,6 +262,11 @@ async def websocket_endpoint(websocket: WebSocket):
                                 combined_audio = b''.join(streaming_audio_chunks)
                                 streaming_audio_chunks = []
                                 await process_audio(combined_audio, is_final=True)
+                        elif data.get('type') == 'process_progressive':
+                            # Process accumulated audio progressively without finalizing
+                            if streaming_audio_chunks:
+                                combined_audio = b''.join(streaming_audio_chunks)
+                                await process_audio(combined_audio, is_final=False)
                 except Exception as e:
                     print(f"Error parsing control message: {e}")
                     pass

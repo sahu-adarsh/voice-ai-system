@@ -11,8 +11,10 @@ export default function VoiceClient() {
   const [isActive, setIsActive] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [currentResponse, setCurrentResponse] = useState('');
+  const [currentTranscript, setCurrentTranscript] = useState('');
   const [error, setError] = useState('');
   const [isRecording, setIsRecording] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -38,17 +40,27 @@ export default function VoiceClient() {
       } else {
         const data = JSON.parse(event.data);
 
-        if (data.type === 'transcript' && data.role === 'user') {
+        if (data.type === 'transcript_partial' && data.role === 'user') {
+          // Progressive transcript update - show but don't finalize
+          setCurrentTranscript(data.text);
+          setIsProcessing(true);
+        } else if (data.type === 'transcript' && data.role === 'user') {
+          // Final transcript
           setMessages(prev => [...prev, { role: 'user', content: data.text }]);
+          setCurrentTranscript('');
           setCurrentResponse('');
           setError('');
+          setIsProcessing(true);
         } else if (data.type === 'llm_chunk') {
           setCurrentResponse(prev => prev + data.text);
+          setIsProcessing(true);
         } else if (data.type === 'assistant_complete') {
           setMessages(prev => [...prev, { role: 'assistant', content: data.text }]);
           setCurrentResponse('');
+          setIsProcessing(false);
         } else if (data.type === 'error') {
           setError(data.message);
+          setIsProcessing(false);
         }
       }
     };
@@ -89,6 +101,7 @@ export default function VoiceClient() {
         let audioChunks: Blob[] = [];
         let isSpeaking = false;
         let streamingInterval: NodeJS.Timeout | null = null;
+        let progressiveTranscriptTimer: NodeJS.Timeout | null = null;
 
         mediaRecorder.ondataavailable = (event) => {
           if (event.data.size > 0) {
@@ -141,6 +154,13 @@ export default function VoiceClient() {
 
               // Start recording and request data every 500ms for streaming
               mediaRecorder.start(500);
+
+              // Request progressive transcription every 2 seconds while speaking
+              progressiveTranscriptTimer = setInterval(() => {
+                if (wsRef.current?.readyState === WebSocket.OPEN && isSpeaking) {
+                  wsRef.current.send(JSON.stringify({ type: 'process_progressive' }));
+                }
+              }, 2000);
             }
 
             // Reset silence timeout
@@ -152,6 +172,12 @@ export default function VoiceClient() {
                 console.log('🔇 Silence detected, stopping recording');
                 mediaRecorder.stop();
                 isSpeaking = false;
+
+                // Stop progressive transcription
+                if (progressiveTranscriptTimer) {
+                  clearInterval(progressiveTranscriptTimer);
+                  progressiveTranscriptTimer = null;
+                }
               }
             }, SILENCE_DURATION);
           }
@@ -225,7 +251,7 @@ export default function VoiceClient() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, currentResponse]);
+  }, [messages, currentResponse, currentTranscript]);
 
   return (
     <div className="flex h-screen">
@@ -251,6 +277,13 @@ export default function VoiceClient() {
               <p>{msg.content}</p>
             </div>
           ))}
+
+          {currentTranscript && (
+            <div className="p-3 rounded-lg bg-blue-50 ml-8 text-gray-900 border-2 border-blue-300 border-dashed">
+              <p className="font-semibold text-sm mb-1 text-blue-600">You (transcribing...)</p>
+              <p className="italic opacity-80">{currentTranscript}</p>
+            </div>
+          )}
 
           {currentResponse && (
             <div className="p-3 rounded-lg bg-gray-100 mr-8 text-gray-900">
@@ -281,10 +314,15 @@ export default function VoiceClient() {
         </button>
 
         {isActive && (
-          <div className="mt-6 text-center">
+          <div className="mt-6 text-center space-y-2">
             <p className="text-lg font-medium text-gray-700">
               {isRecording ? '🟢 Listening...' : '⚪ Waiting for speech...'}
             </p>
+            {isProcessing && (
+              <p className="text-sm text-blue-600 animate-pulse">
+                ⚡ Processing response...
+              </p>
+            )}
           </div>
         )}
 
