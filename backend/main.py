@@ -8,6 +8,7 @@ import tempfile
 import os
 import wave
 import re
+import json
 
 app = FastAPI()
 
@@ -34,8 +35,10 @@ async def websocket_endpoint(websocket: WebSocket):
     ]
 
     processing = False
+    streaming_audio_chunks = []  # Buffer for streaming chunks
+    streaming_active = False
 
-    async def process_audio(audio_data):
+    async def process_audio(audio_data, is_final=True):
         nonlocal processing
 
         if processing:
@@ -168,16 +171,42 @@ async def websocket_endpoint(websocket: WebSocket):
             if message['type'] == 'websocket.disconnect':
                 break
 
+            # Handle text messages (control signals)
+            if 'text' in message:
+                try:
+                    data = json.loads(message['text'])
+                    if isinstance(data, dict):
+                        if data.get('type') == 'speech_start':
+                            print("📡 Streaming mode started")
+                            streaming_active = True
+                            streaming_audio_chunks = []
+                        elif data.get('type') == 'speech_end':
+                            print("✅ Streaming mode ended, processing accumulated audio")
+                            streaming_active = False
+                            if streaming_audio_chunks:
+                                # Concatenate all chunks
+                                combined_audio = b''.join(streaming_audio_chunks)
+                                streaming_audio_chunks = []
+                                await process_audio(combined_audio, is_final=True)
+                except Exception as e:
+                    print(f"Error parsing control message: {e}")
+                    pass
+
             # Check if it's audio data
             if 'bytes' in message:
                 data = message['bytes']
 
                 # Skip very small chunks (likely noise)
-                if len(data) < 5000:
+                if len(data) < 1000:
                     continue
 
-                # Process this complete audio segment
-                await process_audio(data)
+                if streaming_active:
+                    # Buffer chunks while streaming
+                    print(f"📦 Buffering chunk: {len(data)} bytes")
+                    streaming_audio_chunks.append(data)
+                else:
+                    # Process complete audio segment (fallback mode)
+                    await process_audio(data, is_final=True)
 
     except Exception as e:
         if "disconnect" not in str(e).lower():

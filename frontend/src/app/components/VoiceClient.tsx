@@ -83,26 +83,37 @@ export default function VoiceClient() {
         analyserRef.current = analyser;
 
         const mimeType = MediaRecorder.isTypeSupported('audio/wav') ? 'audio/wav' : 'audio/webm';
-        const mediaRecorder = new MediaRecorder(stream, { mimeType });
+        const mediaRecorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 16000 });
         mediaRecorderRef.current = mediaRecorder;
 
         let audioChunks: Blob[] = [];
         let isSpeaking = false;
+        let streamingInterval: NodeJS.Timeout | null = null;
 
         mediaRecorder.ondataavailable = (event) => {
           if (event.data.size > 0) {
             audioChunks.push(event.data);
+
+            // Stream chunk immediately to backend while still recording
+            if (wsRef.current?.readyState === WebSocket.OPEN && isSpeaking) {
+              const chunk = new Blob([event.data], { type: mimeType });
+              console.log('📡 Streaming chunk, size:', chunk.size);
+              wsRef.current.send(chunk);
+            }
           }
         };
 
         mediaRecorder.onstop = () => {
-          if (audioChunks.length > 0 && wsRef.current?.readyState === WebSocket.OPEN) {
-            const audioBlob = new Blob(audioChunks, { type: mimeType });
-            console.log('📤 Sending audio, size:', audioBlob.size);
-            wsRef.current.send(audioBlob);
+          // Send final end-of-speech signal
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ type: 'speech_end' }));
+            console.log('✅ Speech ended signal sent');
           }
           audioChunks = [];
           setIsRecording(false);
+          if (streamingInterval) {
+            clearInterval(streamingInterval);
+          }
         };
 
         // Check audio level periodically
@@ -113,17 +124,25 @@ export default function VoiceClient() {
           analyserRef.current.getByteFrequencyData(dataArray);
           const average = dataArray.reduce((a, b) => a + b) / dataArray.length;
 
-          const SPEECH_THRESHOLD = 10; // Adjust if needed
-          const SILENCE_DURATION = 1500; // 1.5 seconds of silence to stop recording
+          const SPEECH_THRESHOLD = 10;
+          const SILENCE_DURATION = 1000; // Reduced to 1 second for interviews
 
           if (average > SPEECH_THRESHOLD) {
             // Speech detected
             if (!isSpeaking) {
-              console.log('🎤 Speech started');
+              console.log('🎤 Speech started - streaming mode enabled');
               isSpeaking = true;
               setIsRecording(true);
-              mediaRecorder.start();
+
+              // Send start signal
+              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                wsRef.current.send(JSON.stringify({ type: 'speech_start' }));
+              }
+
+              // Start recording and request data every 500ms for streaming
+              mediaRecorder.start(500);
             }
+
             // Reset silence timeout
             if (silenceTimeoutRef.current) {
               clearTimeout(silenceTimeoutRef.current);
@@ -143,7 +162,7 @@ export default function VoiceClient() {
 
         setIsActive(true);
         setError('');
-        console.log('✅ Voice assistant started');
+        console.log('✅ Voice assistant started (streaming mode)');
       } catch (err) {
         setError('Microphone access denied: ' + (err as Error).message);
       }
